@@ -1,83 +1,79 @@
-import streamlit as st
 import pandas as pd
-from io import BytesIO
+import numpy as np
 
-# 웹 페이지 설정
-st.set_page_config(page_title="장학 선발 시스템", layout="wide")
+# 1. 예산 입력 (사용자가 직접 수정 가능)
+TOTAL_BUDGET_LIMIT = 500000000  # 예: 5억 원
 
-st.title("🎓 장학금 선발 자동화 시스템")
-st.markdown("---")
+# 2. 데이터 로드
+student_df = pd.read_csv('2.xlsx - Data.csv')
+mapping_df = pd.read_csv('계열확인.xlsx - Sheet1.csv')
+mapping_dict = mapping_df.set_index('대학').to_dict(orient='index')
 
-# 1. 파일 업로드 섹션
-st.sidebar.header("📂 데이터 파일 업로드")
-student_file = st.sidebar.file_uploader("1. 학생 명단 (2.xlsx)", type=['xlsx'])
-mapping_file = st.sidebar.file_uploader("2. 계열확인 (계열확인.xlsx)", type=['xlsx'])
+# 3. 데이터 매핑 및 필터링
+def get_info(college):
+    info = mapping_dict.get(college, {'계열': '기타', '수업료': 0})
+    return pd.Series([info['계열'], info['수업료']])
 
-# 2. 선발 기준 설정
-st.sidebar.header("⚙️ 선발 기준 설정")
-total_scholarships = st.sidebar.number_input("총 선발 인원", value=60, min_value=1)
-full_limit = st.sidebar.number_input("100% 장학 인원", value=20, min_value=0)
+student_df[['계열', '수업료']] = student_df['대학'].apply(get_info)
 
-if student_file and mapping_file:
-    try:
-        # 데이터 불러오기
-        df_students = pd.read_excel(student_file)
-        df_mapping = pd.read_excel(mapping_file).drop_duplicates()
+# 필터링 조건 적용
+eligible_df = student_df[
+    (student_df['등록학기수'] < 8) &
+    (student_df['포기전 최종학기 취득학점'] >= 12) &
+    (student_df['국적'] != '대한민국') &
+    (student_df['추천기관'] != '국립국제교육원') &
+    (student_df['포기전 최종학기 평점평균'] >= 3.0)
+].copy()
+
+# 4. 등급별 인원 산출 (올림 처리)
+T = len(eligible_df)
+quotas = {
+    '100%': (np.ceil(T / 65), 1.0),
+    '60%': (np.ceil(T / 24), 0.6),
+    '30%': (np.ceil(T / 20), 0.3),
+    '10%': (np.ceil(T / 12), 0.1)
+}
+
+# 5. 계열별 비율 계산
+group_ratios = eligible_df['계열'].value_counts() / T
+
+# 6. 선발 로직 실행
+final_list = []
+for group in group_ratios.index:
+    group_df = eligible_df[eligible_df['계열'] == group].sort_values(by='포기전 최종학기 평점평균', ascending=False)
+    ratio = group_ratios[group]
+    
+    for grade, (total_q, rate) in quotas.items():
+        g_quota = int(round(total_q * ratio))
+        if g_quota == 0: continue
         
-        # 대학명 기준 계열 매칭
-        df_all = pd.merge(df_students, df_mapping, on='대학', how='left')
-        
-        # 전처리
-        df_all['국적'] = df_all['국적'].fillna('').str.strip()
-        df_all['추천기관'] = df_all['추천기관'].fillna('').str.strip()
-        df_all['생년월일'] = pd.to_datetime(df_all['생년월일'])
-
-        # 실행 버튼
-        if st.button("🚀 장학금 선발 정산 시작"):
-            # 계열별 정원 배분
-            dept_counts = df_all['계열'].value_counts(normalize=True)
-            dept_quota = (dept_counts * total_scholarships).round().astype(int)
-
-            # 필터링
-            candidate_df = df_all[
-                (df_all['국적'] != '대한민국') & 
-                (df_all['포기전 최종학기 취득학점'] >= 12) & 
-                (df_all['수강학기수'] < 8) & 
-                (df_all['추천기관'].str.contains('국립국제교육원') == False)
-            ].copy()
-
-            # 정렬 기준 (평점 -> 학년 -> 학기수 -> 나이)
-            sort_by = ['포기전 최종학기 평점평균', '학년', '수강학기수', '생년월일']
-            asc = [False, False, False, True]
-
-            # 계열별 선발
-            final_list = []
-            for dept, quota in dept_quota.items():
-                dept_candidates = candidate_df[candidate_df['계열'] == dept]
-                final_list.append(dept_candidates.sort_values(by=sort_by, ascending=asc).head(quota))
+        temp_top = group_df.head(g_quota)
+        if not temp_top.empty:
+            cut_off_gpa = temp_top.iloc[-1]['포기전 최종학기 평점평균']
+            selected = group_df[group_df['포기전 최종학기 평점평균'] >= cut_off_gpa].copy()
+            selected = selected[~selected['학번'].isin([s['학번'] for s in final_list])]
             
-            # 통합 및 등급 부여
-            selected_df = pd.concat(final_list).sort_values(by=sort_by, ascending=asc).reset_index(drop=True)
-            selected_df['장학내용'] = '수업료 70%'
-            selected_df.loc[0:full_limit-1, '장학내용'] = '수업료 100%'
-
-            # 결과 화면 출력
-            st.success(f"✅ 총 {len(selected_df)}명의 선발이 완료되었습니다!")
-            st.dataframe(selected_df)
-
-            # 엑셀 다운로드 파일 생성
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
-                selected_df.to_excel(writer, index=False)
+            for _, row in selected.iterrows():
+                student_data = row.to_dict()
+                student_data['장학등급'] = grade
+                student_data['수혜금액'] = int(row['수업료'] * rate)
+                final_list.append(student_data)
             
-            st.download_button(
-                label="📥 최종 결과 엑셀 다운로드",
-                data=output.getvalue(),
-                file_name="최종_장학선발_결과.xlsx",
-                mime="application/vnd.ms-excel"
-            )
+            group_df = group_df[~group_df['학번'].isin(selected['학번'])]
 
-    except Exception as e:
-        st.error(f"오류가 발생했습니다: {e}")
+# 7. 예산 검증 및 결과 보고
+final_df = pd.DataFrame(final_list)
+total_spent = final_df['수혜금액'].sum()
+
+print("-" * 30)
+print(f"입력된 제한 예산: {TOTAL_BUDGET_LIMIT:,}원")
+print(f"실제 집행 예정액: {total_spent:,}원")
+
+if total_spent > TOTAL_BUDGET_LIMIT:
+    diff = total_spent - TOTAL_BUDGET_LIMIT
+    print(f"⚠️ 경고: 예산이 {diff:,}원 초과되었습니다! 인원 조정이 필요합니다.")
 else:
-    st.info("왼쪽 사이드바에서 두 개의 엑셀 파일을 모두 업로드해주세요.")
+    print("✅ 예산 범위 내에 있습니다. 선발을 진행합니다.")
+print("-" * 30)
+
+final_df.to_excel('장학선발_최종결과_예산체크.xlsx', index=False)
